@@ -1,4 +1,3 @@
-
 # Python virtual environments
 .venv/
 venv/
@@ -32,6 +31,18 @@ profiles/
 # Operating system files
 .DS_Store
 
-
 # Private project notes
 chat.md
+
+# SQLite database and runtime state
+*.db
+*.sqlite3
+data/*.db*
+data/session_category.txt
+data/export.json
+
+# Local proxy credentials (never commit)
+proxies.txt
+
+# Debug/scratch scripts
+inspect_moviesleech.py
