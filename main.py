@@ -115,7 +115,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_shorten(args: argparse.Namespace) -> int:
     logger = get_logger("cli")
-    result = shorten(args.url, provider=args.provider)
+    result = shorten(
+        args.url,
+        provider=args.provider,
+        alias=getattr(args, "alias", None),
+        ad_type=getattr(args, "ad_type", None),
+    )
     if result.ok:
         logger.info("Shortened: %s -> %s", result.original_url, result.short_url)
         print(f"[{result.provider}] {result.short_url}")
@@ -171,6 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_short = sub.add_parser("shorten", help="Shorten a URL via ShrinkEarn/ShrtFly")
     p_short.add_argument("url", help="URL to shorten")
     p_short.add_argument("--provider", choices=["auto", "shrinkearn", "shrtfly"], default="auto")
+    p_short.add_argument("--alias", default=None, help="Optional custom alias")
+    p_short.add_argument("--ad-type", dest="ad_type", type=int, choices=[1, 2], default=None, help="ShrtFly ad type: 1 mainstream, 2 adult")
     p_short.set_defaults(func=cmd_shorten)
 
     return parser
