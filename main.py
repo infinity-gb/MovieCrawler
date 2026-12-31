@@ -1,291 +1,194 @@
 from __future__ import annotations
 
-import os
-
-from playwright.sync_api import Error as PlaywrightError
+import argparse
+import sys
 
 from config.connection import get_database_path, test_connection
 from config.settings import settings
-from crawler.browser_manager import BrowserManager
-from crawler.metadata_extractor import (
-    extract_season_from_episode,
-    parse_series_info,
-)
-from crawler.navigator import extract_quality_links, resolve_archive_url
-from crawler.url_discovery import (
-    choose_session_category,
-    discover_movie_pages,
-    discover_target_sites,
-)
+from crawler.coordinator import run_pending_tasks
+from crawler.exporter import export_to_json
+from crawler.url_shortener import shorten
 from database.manager import (
-    get_episode_counts_by_season,
-    get_movie_with_links,
-    get_quality_count,
-    get_stored_seasons,
+    add_task,
+    get_status_summary,
+    get_tasks,
     init_db,
-    insert_download_link,
-    movie_exists,
-    upsert_movie,
+    retry_failed_tasks,
 )
 from utils.logger import get_logger
 
 
-def _parse_allowed_seasons() -> set[int]:
-    raw = os.getenv("SEASON_FILTER", "").strip()
-    if not raw:
-        return set()
-    return {int(x.strip()) for x in raw.split(",") if x.strip().isdigit()}
-
-
-def main() -> int:
-    logger = get_logger("main")
-    logger.info("Starting MovieCrawler")
-    logger.info("Environment: %s", settings.app_env)
+def cmd_init(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
     logger.info("Database path: %s", get_database_path())
-    logger.info("Headless mode: %s", settings.headless)
+    if not test_connection():
+        logger.error("SQLite connection check: FAILED")
+        return 1
+    init_db()
+    print(f"Database initialized at {get_database_path()}")
+    return 0
+
+
+def cmd_add_task(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
+    init_db()
+    task_id = add_task(args.url, task_type=args.type)
+    logger.info("Added task id=%s url=%s type=%s", task_id, args.url, args.type)
+    print(f"Added task id={task_id}: {args.url} (type={args.type}, status=PENDING)")
+    return 0
+
+
+def cmd_tasks(args: argparse.Namespace) -> int:
+    init_db()
+    tasks = get_tasks(status=args.status)
+    if not tasks:
+        print("No tasks found.")
+        return 0
+    print(f"{'ID':<5} {'STATUS':<10} {'ATT':<4} {'TYPE':<12} URL")
+    print("-" * 90)
+    for t in tasks:
+        print(
+            f"{t['id']:<5} {t['status']:<10} {t['attempts']:<4} "
+            f"{(t.get('task_type') or 'auto'):<12} {t['url']}"
+        )
+        if t.get("last_error"):
+            print(f"      error: {t['last_error'][:120]}")
+    return 0
+
+
+def cmd_crawl(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
+    logger.info("Starting CLI crawl (limit=%s category=%s)", args.limit, args.category)
 
     if not test_connection():
         logger.error("SQLite connection check: FAILED")
         return 1
-    logger.info("SQLite connection check: OK")
 
+    if args.url:
+        init_db()
+        task_id = add_task(args.url, task_type=args.type)
+        logger.info("Enqueued manual URL task id=%s: %s", task_id, args.url)
+
+    summary = run_pending_tasks(
+        limit=args.limit,
+        category=args.category,
+        auto_discover=not args.no_auto_discover,
+    )
+    print(
+        f"Crawl complete: processed={summary['processed']} "
+        f"succeeded={summary['succeeded']} failed={summary['failed']}"
+    )
+    return 0 if summary["failed"] == 0 else 2
+
+
+def cmd_retry(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
     init_db()
-
-    category = choose_session_category()
-    logger.info("Session category: %s", category)
-
-    skip_enabled = os.getenv("SKIP_PROCESSED", "0") == "1"
-    logger.info("Skip already processed enabled: %s", skip_enabled)
-
-    allowed_seasons = _parse_allowed_seasons()
-    if allowed_seasons:
-        logger.info("SEASON_FILTER active: %s", sorted(allowed_seasons))
-
-    with BrowserManager() as bm:
-        page = bm.new_page(block_ads=True)
-
-        override_url = os.getenv("TARGET_URL", "").strip()
-        if override_url:
-            logger.info("TARGET_URL override: %s", override_url)
-            movie_url = override_url
-        else:
-            target_sites = discover_target_sites(page, category)
-            if not target_sites:
-                logger.warning("No target sites found")
-                return 0
-            target_site = target_sites[0]
-            logger.info("Using target site: %s", target_site)
-
-            movies = discover_movie_pages(page, target_site)
-            if not movies:
-                logger.warning("No movie detail pages found")
-                return 0
-
-            chosen = None
-            for m in movies:
-                if skip_enabled and movie_exists(m["url"]):
-                    logger.info("Skipping already processed: %s", m["url"])
-                    continue
-                chosen = m
-                break
-
-            if chosen is None:
-                logger.info("All discovered items are already processed")
-                return 0
-
-            movie_url = chosen["url"]
-            logger.info("Processing: %s", movie_url)
-
-        quality_links = extract_quality_links(page, movie_url)
-        if not quality_links:
-            logger.warning("No quality links found for %s", movie_url)
-            return 0
-
-        season_entries = [q for q in quality_links if q.get("season") is not None]
-        page_seasons = sorted({int(q["season"]) for q in season_entries if q.get("season")})
-        page_qualities = sorted({q["quality"] for q in season_entries if q.get("quality")})
-        page_total_seasons = max(page_seasons) if page_seasons else None
-
-        if allowed_seasons and season_entries:
-            before_n = len(quality_links)
-            quality_links = [q for q in quality_links if q.get("season") in allowed_seasons]
-            logger.info(
-                "SEASON_FILTER=%s applied: %d -> %d link(s)",
-                sorted(allowed_seasons), before_n, len(quality_links),
-            )
-            if not quality_links:
-                logger.warning(
-                    "SEASON_FILTER=%s matched no Episode Links. Available seasons: %s",
-                    sorted(allowed_seasons), page_seasons,
-                )
-                return 0
-
-        title = None
-        try:
-            h1 = page.locator("h1").first
-            if h1.count() > 0:
-                title = h1.inner_text().strip()
-        except Exception:
-            pass
-        if not title:
-            try:
-                title = page.title().split(" - ")[0].strip()
-            except Exception:
-                title = None
-
-        title_is_series, title_total, title_label = parse_series_info(title)
-        is_series = bool(season_entries) or title_is_series
-        totals = [x for x in (page_total_seasons, title_total) if x is not None]
-        total_seasons = max(totals) if totals else None
-
-        logger.info(
-            "Detected content type: %s | page_seasons=%s | page_qualities=%s | blocks=%d | total_seasons=%s",
-            "series" if is_series else "movie",
-            page_seasons, page_qualities, len(season_entries), total_seasons,
-        )
-
-        if is_series and allowed_seasons and not season_entries:
-            logger.warning(
-                "SEASON_FILTER=%s was requested but no season blocks were parsed on the page; "
-                "refusing to blindly crawl from Season 1.",
-                sorted(allowed_seasons),
-            )
-            return 0
-
-        movie_id = upsert_movie(
-            movie_url,
-            title,
-            is_series=is_series,
-            total_seasons=total_seasons,
-        )
-        logger.info(
-            "Stored movie id=%s title=%s type=%s total_seasons=%s",
-            movie_id, (title or "")[:70],
-            "series" if is_series else "movie", total_seasons,
-        )
-
-        resolved = 0
-        for idx, q in enumerate(quality_links, 1):
-            logger.info(
-                "Resolving link %d/%d: S%s %s | %s | %s",
-                idx, len(quality_links),
-                q.get("season"), q.get("quality") or "",
-                q.get("text") or "",
-                q["url"],
-            )
-
-            if page.is_closed():
-                logger.warning("Page was closed; recreating new page...")
-                page = bm.new_page(block_ads=True)
-
-            results = []
-            for attempt in range(1, 4):
-                if page.is_closed():
-                    logger.warning("Page closed before attempt %d; recreating/restarting...", attempt)
-                    try:
-                        page = bm.new_page(block_ads=True)
-                    except PlaywrightError as exc:
-                        logger.warning("new_page failed (%s); restarting browser", exc)
-                        bm.restart()
-                        page = bm.new_page(block_ads=True)
-                try:
-                    results = resolve_archive_url(
-                        page,
-                        q["url"],
-                        source_entry={
-                            "season": q.get("season"),
-                            "quality": q.get("quality"),
-                        },
-                    )
-                except PlaywrightError as exc:
-                    msg = str(exc).lower()
-                    logger.warning("Resolve error on attempt %d for %s: %s", attempt, q["url"], exc)
-                    results = []
-                    if (
-                        page.is_closed()
-                        or "closed" in msg
-                        or "err_aborted" in msg
-                        or "detached" in msg
-                    ):
-                        logger.warning("Browser/page unhealthy (%s); full restart...", exc)
-                        try:
-                            bm.restart()
-                            page = bm.new_page(block_ads=True)
-                        except PlaywrightError as exc2:
-                            logger.warning("Restart failed: %s", exc2)
-                            break
-                if results:
-                    break
-                logger.warning("Attempt %d failed for %s; retrying after backoff...", attempt, q["url"])
-                try:
-                    if not page.is_closed():
-                        page.wait_for_timeout(5000 * attempt)
-                    else:
-                        import time; time.sleep(5 * attempt)
-                except PlaywrightError:
-                    import time; time.sleep(5 * attempt)
-
-            if not results:
-                logger.warning("Giving up on link: %s", q["url"])
-                continue
-
-            for res in results:
-                meta = res["meta"]
-                fn_lower = (meta.file_name or "").lower()
-                url_lower = (res.get("driveseed_url") or "").lower()
-                if fn_lower.endswith(".zip") or url_lower.endswith(".zip"):
-                    logger.warning("Skipping zip/batch file result: %s", res.get("driveseed_url"))
-                    continue
-                season_num = res.get("season")
-                if season_num is None:
-                    season_num = extract_season_from_episode(res.get("episode"), meta.file_name)
-                if season_num is None:
-                    season_num = q.get("season")
-                insert_download_link(
-                    movie_id=movie_id,
-                    driveseed_url=res["driveseed_url"],
-                    quality=meta.quality,
-                    language=meta.language,
-                    file_name=meta.file_name,
-                    file_size=meta.size,
-                    episode=res["episode"],
-                    season=season_num,
-                )
-                resolved += 1
-
-        try:
-            qcount = get_quality_count(movie_id)
-        except Exception:
-            qcount = -1
-        logger.info("Stored %d link record(s); distinct qualities=%d", resolved, qcount)
-
-        if is_series:
-            try:
-                stored_seasons = get_stored_seasons(movie_id)
-                ep_counts = get_episode_counts_by_season(movie_id)
-                logger.info(
-                    "Series progress: %d/%s seasons stored; per-season episodes: %s",
-                    len(stored_seasons),
-                    total_seasons if total_seasons is not None else "?",
-                    ep_counts,
-                )
-                if total_seasons:
-                    missing = sorted(set(range(1, total_seasons + 1)) - set(stored_seasons))
-                    if missing:
-                        logger.warning("Missing seasons: %s (expected %d total)", missing, total_seasons)
-            except Exception as exc:
-                logger.warning("Could not compute season progress: %s", exc)
-
-        db_state = get_movie_with_links(movie_url)
-        if db_state:
-            logger.info("DB movie: %s", db_state["movie"])
-            for l in db_state["links"][:50]:
-                logger.info("DB link: %s", l)
-            if len(db_state["links"]) > 50:
-                logger.info("... and %d more DB links", len(db_state["links"]) - 50)
-
-    logger.info("Crawl run complete")
+    count = retry_failed_tasks()
+    logger.info("Reset %d FAILED task(s) to PENDING", count)
+    print(f"Reset {count} failed task(s) to PENDING.")
     return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    init_db()
+    summary = get_status_summary()
+    print("MovieCrawler Status")
+    print("-------------------")
+    print(f"Database: {get_database_path()}")
+    print(f"Total tasks: {summary['total_tasks']}")
+    for st in ("PENDING", "RUNNING", "COMPLETED", "FAILED"):
+        print(f"  {st:<10}: {summary['tasks'][st]}")
+    print(f"Movies stored: {summary['total_movies']} (series: {summary['total_series']})")
+    print(f"Download links stored: {summary['total_links']}")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
+    init_db()
+    path = export_to_json(args.output)
+    logger.info("Exported JSON to %s", path)
+    print(f"Exported data to {path}")
+    return 0
+
+
+def cmd_shorten(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
+    result = shorten(args.url, provider=args.provider)
+    if result.ok:
+        logger.info("Shortened: %s -> %s", result.original_url, result.short_url)
+        print(f"[{result.provider}] {result.short_url}")
+        return 0
+    logger.warning("Shortening failed: %s", result.error)
+    print(f"Shortening failed: {result.error}")
+    print(f"Original URL: {result.original_url}")
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="moviecrawler",
+        description="MovieCrawler CLI - movie/series crawler with Playwright + SQLite",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_init = sub.add_parser("init", help="Initialize the project database")
+    p_init.set_defaults(func=cmd_init)
+
+    p_add = sub.add_parser("add-task", help="Add a crawling task")
+    p_add.add_argument("url", help="URL to crawl (movie page, archive link, or modlist category)")
+    p_add.add_argument(
+        "--type",
+        default="auto",
+        choices=["auto", "movie_page", "archive", "discover"],
+        help="Task type (default: auto)",
+    )
+    p_add.set_defaults(func=cmd_add_task)
+
+    p_tasks = sub.add_parser("tasks", help="Display stored tasks")
+    p_tasks.add_argument("--status", choices=["PENDING", "RUNNING", "COMPLETED", "FAILED"], default=None)
+    p_tasks.set_defaults(func=cmd_tasks)
+
+    p_crawl = sub.add_parser("crawl", help="Start crawling pending tasks")
+    p_crawl.add_argument("--limit", type=int, default=None, help="Max number of tasks to process")
+    p_crawl.add_argument("--category", choices=["bollywood", "hollywood"], default=None)
+    p_crawl.add_argument("--url", default=None, help="Add and crawl this URL immediately")
+    p_crawl.add_argument("--type", default="auto", choices=["auto", "movie_page", "archive", "discover"])
+    p_crawl.add_argument("--no-auto-discover", action="store_true", help="Do not enqueue modlist discovery if no pending tasks")
+    p_crawl.set_defaults(func=cmd_crawl)
+
+    p_retry = sub.add_parser("retry", help="Retry failed tasks")
+    p_retry.set_defaults(func=cmd_retry)
+
+    p_status = sub.add_parser("status", help="Display crawler status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_export = sub.add_parser("export", help="Export collected data to JSON")
+    p_export.add_argument("--output", default=None, help="Output JSON path (default: data/export.json)")
+    p_export.set_defaults(func=cmd_export)
+
+    p_short = sub.add_parser("shorten", help="Shorten a URL via ShrinkEarn/ShrtFly")
+    p_short.add_argument("url", help="URL to shorten")
+    p_short.add_argument("--provider", choices=["auto", "shrinkearn", "shrtfly"], default="auto")
+    p_short.set_defaults(func=cmd_shorten)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 0
+
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
