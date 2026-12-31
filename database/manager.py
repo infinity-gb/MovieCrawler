@@ -54,6 +54,7 @@ def init_db() -> None:
         migrations = [
             ("download_links", "episode TEXT"),
             ("download_links", "season INTEGER"),
+            ("download_links", "short_url TEXT"),
             ("movies", "total_seasons INTEGER"),
             ("movies", "content_type TEXT DEFAULT 'movie'"),
             ("crawl_tasks", "task_type TEXT DEFAULT 'auto'"),
@@ -154,7 +155,7 @@ def get_movie_with_links(source_url: str) -> dict | None:
         if not m:
             return None
         links = conn.execute(
-            "SELECT episode, season, quality, language, file_name, file_size, driveseed_url "
+            "SELECT episode, season, quality, language, file_name, file_size, driveseed_url, short_url "
             "FROM download_links WHERE movie_id = ? ORDER BY season, episode",
             (m["id"],),
         ).fetchall()
@@ -206,7 +207,7 @@ def get_all_movies_with_links() -> list[dict]:
         result = []
         for m in movies:
             links = conn.execute(
-                "SELECT episode, season, quality, language, file_name, file_size, driveseed_url, resolved_at "
+                "SELECT episode, season, quality, language, file_name, file_size, driveseed_url, short_url, resolved_at "
                 "FROM download_links WHERE movie_id = ? ORDER BY season, episode, quality",
                 (m["id"],),
             ).fetchall()
@@ -358,3 +359,29 @@ def get_status_summary() -> dict:
             "total_series": int(series_row["c"]) if series_row else 0,
             "total_links": int(link_row["c"]) if link_row else 0,
         }
+
+def update_short_url(driveseed_url: str, short_url: str | None) -> int:
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE download_links SET short_url = ? WHERE driveseed_url = ?",
+            (short_url, driveseed_url),
+        )
+        conn.commit()
+    return cur.rowcount
+
+
+def get_links_without_short_url(limit: int | None = None) -> list[dict]:
+    with get_connection() as conn:
+        q = (
+            "SELECT dl.id, dl.movie_id, dl.driveseed_url, dl.quality, dl.episode, dl.season, "
+            "m.title AS movie_title "
+            "FROM download_links dl JOIN movies m ON m.id = dl.movie_id "
+            "WHERE dl.short_url IS NULL OR TRIM(dl.short_url) = '' "
+            "ORDER BY dl.id"
+        )
+        if limit is not None:
+            q += " LIMIT ?"
+            rows = conn.execute(q, (limit,)).fetchall()
+        else:
+            rows = conn.execute(q).fetchall()
+    return [dict(r) for r in rows]

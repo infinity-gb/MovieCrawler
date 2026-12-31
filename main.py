@@ -10,10 +10,12 @@ from crawler.exporter import export_to_json
 from crawler.url_shortener import shorten
 from database.manager import (
     add_task,
+    get_links_without_short_url,
     get_status_summary,
     get_tasks,
     init_db,
     retry_failed_tasks,
+    update_short_url,
 )
 from utils.logger import get_logger
 
@@ -131,6 +133,47 @@ def cmd_shorten(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_shorten_links(args: argparse.Namespace) -> int:
+    logger = get_logger("cli")
+    init_db()
+    links = get_links_without_short_url(limit=args.limit)
+    if not links:
+        print("No links need shortening.")
+        return 0
+
+    total = len(links)
+    ok_count = 0
+    fail_count = 0
+
+    import hashlib
+    import re as _re
+
+    for i, link in enumerate(links, 1):
+        driveseed = link["driveseed_url"]
+        alias = None
+        if args.alias_prefix:
+            h = hashlib.sha1(driveseed.encode("utf-8")).hexdigest()[:6]
+            base = _re.sub(r"[^A-Za-z0-9]", "", link.get("movie_title") or "link")[:18].lower()
+            alias = f"{args.alias_prefix}{base or 'x'}{h}"
+
+        res = shorten(
+            driveseed,
+            provider=args.provider,
+            alias=alias,
+            ad_type=args.ad_type,
+        )
+        if res.ok and res.short_url:
+            update_short_url(driveseed, res.short_url)
+            ok_count += 1
+            logger.info("[%d/%d] %s -> %s", i, total, driveseed[:80], res.short_url)
+        else:
+            fail_count += 1
+            logger.warning("[%d/%d] FAILED %s: %s", i, total, driveseed[:80], res.error)
+
+    print(f"Shortened {ok_count}/{total} link(s); failed={fail_count}")
+    return 0 if fail_count == 0 else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="moviecrawler",
@@ -179,6 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_short.add_argument("--alias", default=None, help="Optional custom alias")
     p_short.add_argument("--ad-type", dest="ad_type", type=int, choices=[1, 2], default=None, help="ShrtFly ad type: 1 mainstream, 2 adult")
     p_short.set_defaults(func=cmd_shorten)
+
+    p_short_links = sub.add_parser("shorten-links", help="Shorten stored driveseed links and save short URLs to DB")
+    p_short_links.add_argument("--provider", choices=["auto", "shrinkearn", "shrtfly"], default="auto")
+    p_short_links.add_argument("--limit", type=int, default=None)
+    p_short_links.add_argument("--alias-prefix", default=None)
+    p_short_links.add_argument("--ad-type", dest="ad_type", type=int, choices=[1, 2], default=None)
+    p_short_links.set_defaults(func=cmd_shorten_links)
 
     return parser
 

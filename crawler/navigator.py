@@ -27,8 +27,10 @@ try:
 except Exception:
     def human_delay(min_sec: float = 1.0, max_sec: float = 2.0) -> None:
         pass
+
     def human_mouse_move(page: Page, steps: int = 4) -> None:
         pass
+
 
 logger = get_logger("crawler.navigator")
 
@@ -386,6 +388,18 @@ def _is_driveseed_target(url: str) -> bool:
     return "driveseed.org/file/" in low or "driveseed.org/list/" in low
 
 
+def _is_blank_or_loading(url: str) -> bool:
+    if not url:
+        return True
+    low = url.lower()
+    return (
+        low == "about:blank"
+        or low.startswith("chrome://")
+        or low.startswith("data:")
+        or low.startswith("edge://")
+    )
+
+
 def _close_ad_popups(context) -> None:
     try:
         pages = list(context.pages)
@@ -404,6 +418,20 @@ def _close_ad_popups(context) -> None:
                 pass
 
 
+def _close_extra_pages_except(context, keep: Page) -> None:
+    try:
+        pages = list(context.pages)
+    except PlaywrightError:
+        return
+    for p in pages:
+        if p is keep:
+            continue
+        try:
+            p.close()
+        except PlaywrightError:
+            pass
+
+
 def _looks_like_quality_link(item: dict, movie_host: str) -> bool:
     url = item.get("url", "")
     host = _strip_www(urlparse(url).netloc)
@@ -419,6 +447,13 @@ def _looks_like_quality_link(item: dict, movie_host: str) -> bool:
         return True
     blob = f"{item.get('text','')} {item.get('title','')} {url}"
     return bool(QUALITY_RE.search(blob))
+
+
+def _parse_season_filter() -> set[int]:
+    raw = os.getenv("SEASON_FILTER", "").strip()
+    if not raw:
+        return set()
+    return {int(x.strip()) for x in raw.split(",") if x.strip().isdigit()}
 
 
 def extract_season_entries(page: Page) -> list[dict]:
@@ -446,13 +481,6 @@ def extract_season_entries(page: Page) -> list[dict]:
             "batch_url": r.get("batch_url"),
         })
     return blocks
-
-
-def _parse_season_filter() -> set[int]:
-    raw = os.getenv("SEASON_FILTER", "").strip()
-    if not raw:
-        return set()
-    return {int(x.strip()) for x in raw.split(",") if x.strip().isdigit()}
 
 
 def extract_quality_links(page: Page, movie_url: str) -> list[dict]:
@@ -598,8 +626,10 @@ def _click_label(page: Page, labels: list[str], timeout_ms: int = 15000, poll_ms
         if info is not None:
             try:
                 if _click_marked(page, timeout_ms=5000):
-                    logger.info("Clicked: tag=%s text='%s' href=%s",
-                                info.get("tag"), (info.get("text") or "")[:60], info.get("href"))
+                    logger.info(
+                        "Clicked: tag=%s text='%s' href=%s",
+                        info.get("tag"), (info.get("text") or "")[:60], info.get("href"),
+                    )
                     return True
             finally:
                 _clear_marker(page)
@@ -645,8 +675,10 @@ def _click_and_follow(
     href = (info.get("href") or "").strip()
 
     if href and not href.startswith(("javascript:", "#")) and _is_chain_url(href):
-        logger.info("Direct navigating to href: tag=%s text='%s' href=%s",
-                    info.get("tag"), (info.get("text") or "")[:50], href[:120])
+        logger.info(
+            "Direct navigating to href: tag=%s text='%s' href=%s",
+            info.get("tag"), (info.get("text") or "")[:50], href[:120],
+        )
         _clear_marker(page)
         for attempt in range(1, 3):
             if page.is_closed():
@@ -696,22 +728,19 @@ def _click_and_follow(
                 if p.is_closed():
                     continue
                 try:
-                    pu = p.url
+                    pu = p.url or ""
                 except PlaywrightError:
                     pu = ""
                 if _is_chain_url(pu):
                     chosen = p
                     break
-                if pu and not _is_chain_url(pu):
-                    logger.info("Closing popup: %s", pu[:100])
+                if _is_ad_url(pu):
+                    logger.info("Closing ad popup: %s", pu[:100])
                     try:
                         p.close()
                     except PlaywrightError:
                         pass
-                    try:
-                        new_pages.remove(p)
-                    except ValueError:
-                        pass
+                # blank/loading or unknown: keep waiting, do NOT close
 
             if chosen is not None:
                 try:
@@ -820,6 +849,42 @@ def extract_list_items(page: Page) -> list[dict]:
 def _click_series_tab_and_wait(page: Page, label: str, timeout_ms: int = 10000, poll_ms: int = 300) -> Page | None:
     if page.is_closed():
         return None
+
+    info = _find_element_info(page, [label], timeout_ms=timeout_ms, poll_ms=poll_ms)
+    if info is None:
+        try:
+            cur = page.url if not page.is_closed() else "(closed)"
+        except PlaywrightError:
+            cur = "(closed)"
+        logger.warning("Series label '%s' not found/clickable on %s", label, cur)
+        return None
+
+    href = (info.get("href") or "").strip()
+
+    # Direct navigation for chain hrefs (e.g., Episode N -> thenaukriadda)
+    if href and not href.startswith(("javascript:", "#")) and _is_chain_url(href):
+        logger.info(
+            "Direct navigating for series label '%s': tag=%s href=%s",
+            label, info.get("tag"), href[:120],
+        )
+        _clear_marker(page)
+        for attempt in range(1, 3):
+            if page.is_closed():
+                return None
+            try:
+                page.goto(href, wait_until="domcontentloaded", timeout=settings.playwright_timeout_ms)
+                _wait_settle(page, 1500)
+                logger.info("Navigated to: %s", page.url)
+                return page
+            except PlaywrightError as exc:
+                logger.warning("Direct goto for series label '%s' attempt %d failed: %s", label, attempt, exc)
+                try:
+                    page.wait_for_timeout(3000)
+                except PlaywrightError:
+                    pass
+        logger.warning("Direct goto failed twice for series label '%s'", label)
+        return None
+
     context = page.context
     new_pages: list[Page] = []
 
@@ -836,11 +901,13 @@ def _click_series_tab_and_wait(page: Page, label: str, timeout_ms: int = 10000, 
         loops = max(1, timeout_ms // poll_ms)
         for _ in range(loops):
             _close_ad_popups(context)
+
+            # Check newly opened tabs
             for p in list(new_pages):
                 if p.is_closed():
                     continue
                 try:
-                    pu = p.url
+                    pu = p.url or ""
                 except PlaywrightError:
                     pu = ""
                 if _is_chain_url(pu):
@@ -849,18 +916,30 @@ def _click_series_tab_and_wait(page: Page, label: str, timeout_ms: int = 10000, 
                     except PlaywrightError:
                         pass
                     logger.info("Series label '%s' opened chain popup: %s", label, p.url)
+                    for other in list(new_pages):
+                        if other is not p and not other.is_closed():
+                            try:
+                                other.close()
+                            except PlaywrightError:
+                                pass
                     return p
-                if pu and not _is_chain_url(pu):
+                if _is_ad_url(pu):
+                    logger.info("Closing ad popup from series label '%s': %s", label, pu[:100])
                     try:
                         p.close()
                     except PlaywrightError:
                         pass
-                    try:
-                        new_pages.remove(p)
-                    except ValueError:
-                        pass
+                # Blank/loading: keep waiting
 
             if page.is_closed():
+                for p in list(new_pages):
+                    if p.is_closed():
+                        continue
+                    try:
+                        if _is_chain_url(p.url):
+                            return p
+                    except PlaywrightError:
+                        continue
                 return None
 
             try:
@@ -875,20 +954,32 @@ def _click_series_tab_and_wait(page: Page, label: str, timeout_ms: int = 10000, 
                 logger.info("Series label '%s' navigated to: %s", label, page.url)
                 return page
 
-            try:
-                if page.get_by_text(re.compile(r"Fast Server", re.I)).count() > 0:
-                    logger.info("Series label '%s' revealed Fast Server on same page", label)
-                    return page
-            except PlaywrightError:
-                pass
+            # Only accept a real clickable Fast Server element on the same page
+            fs_info = _find_element_info(page, STEP_LABELS["fast_server"], timeout_ms=800, poll_ms=200)
+            if fs_info is not None:
+                logger.info("Series label '%s' revealed clickable Fast Server on same page", label)
+                return page
 
             try:
                 page.wait_for_timeout(poll_ms)
             except PlaywrightError:
                 return None
 
-        logger.info("After series label '%s' click, staying on: %s", label, page.url)
-        return page
+        # Final check for any new tab that became chain URL
+        for p in list(new_pages):
+            if not p.is_closed():
+                try:
+                    if _is_chain_url(p.url):
+                        return p
+                except PlaywrightError:
+                    pass
+
+        try:
+            cur = page.url if not page.is_closed() else "(closed)"
+        except PlaywrightError:
+            cur = "(closed)"
+        logger.info("After series label '%s' click, no chain page detected (current: %s)", label, cur)
+        return None
     finally:
         try:
             context.remove_listener("page", on_new_page)
@@ -921,8 +1012,10 @@ def _resolve_chain_from_current_page(page: Page) -> list[dict] | None:
     robot_info = _find_element_info(page, STEP_LABELS["robot"], timeout_ms=15000)
     if robot_info is not None:
         if _click_marked(page, timeout_ms=5000):
-            logger.info("Clicked robot: tag=%s text='%s'",
-                        robot_info.get("tag"), (robot_info.get("text") or "")[:60])
+            logger.info(
+                "Clicked robot: tag=%s text='%s'",
+                robot_info.get("tag"), (robot_info.get("text") or "")[:60],
+            )
         else:
             logger.warning("Robot click failed")
         _clear_marker(page)
@@ -974,41 +1067,54 @@ def _resolve_chain_from_current_page(page: Page) -> list[dict] | None:
     target_url = None
     context = page.context
 
-    for _ in range(80):
-        _close_ad_popups(context)
+    wait_pages: list[Page] = []
 
-        if not page.is_closed():
-            try:
-                u = page.url
-            except PlaywrightError:
-                u = ""
-            if _is_driveseed_target(u):
-                target_page = page
-                target_url = u
+    def _on_wait_page(p: Page) -> None:
+        wait_pages.append(p)
+
+    context.on("page", _on_wait_page)
+    try:
+        for _ in range(80):
+            _close_ad_popups(context)
+
+            if not page.is_closed():
+                try:
+                    u = page.url
+                except PlaywrightError:
+                    u = ""
+                if _is_driveseed_target(u):
+                    target_page = page
+                    target_url = u
+                    break
+
+            if not target_url:
+                for p in list(wait_pages):
+                    if p.is_closed():
+                        continue
+                    try:
+                        pu = p.url
+                    except PlaywrightError:
+                        continue
+                    if _is_driveseed_target(pu):
+                        target_page = p
+                        target_url = pu
+                        break
+
+            if target_url:
                 break
 
-        for p in list(context.pages):
-            if p.is_closed():
-                continue
-            try:
-                pu = p.url
-            except PlaywrightError:
-                continue
-            if _is_driveseed_target(pu):
-                target_page = p
-                target_url = pu
+            if page.is_closed():
                 break
 
-        if target_url:
-            break
-
-        if page.is_closed():
-            break
-
+            try:
+                page.wait_for_timeout(500)
+            except PlaywrightError:
+                break
+    finally:
         try:
-            page.wait_for_timeout(500)
+            context.remove_listener("page", _on_wait_page)
         except PlaywrightError:
-            break
+            pass
 
     if not target_url or target_page is None or target_page.is_closed():
         try:
@@ -1126,11 +1232,18 @@ def _resolve_chain_from_current_page(page: Page) -> list[dict] | None:
     if target_page.is_closed():
         return None
     meta = extract_driveseed_metadata(target_page)
+    combined_name = meta.file_name or ""
+    m_se = re.search(r"S(\d{1,2})E(\d{1,2})", combined_name, re.I)
+    episode = None
+    season = None
+    if m_se:
+        episode = f"S{int(m_se.group(1)):02d}E{int(m_se.group(2)):02d}"
+        season = int(m_se.group(1))
     return [{
         "driveseed_url": target_url,
         "meta": meta,
-        "episode": None,
-        "season": None,
+        "episode": episode,
+        "season": season,
     }]
 
 
@@ -1141,7 +1254,7 @@ def _resolve_series_target(page: Page, label: str) -> list[dict] | None:
             cur = page.url if not page.is_closed() else "(closed)"
         except PlaywrightError:
             cur = "(closed)"
-        logger.warning("Could not click series label '%s' on %s", label, cur)
+        logger.warning("Could not resolve series label '%s' on %s", label, cur)
         return None
     page = next_page
     logger.info("After clicking series label '%s': %s", label, page.url)
@@ -1218,7 +1331,16 @@ def _resolve_archive_url_inner(page: Page, archive_url: str) -> list[dict]:
             for item in res:
                 if item.get("episode") is None:
                     item["episode"] = label
+                if item.get("season") is None:
+                    meta = item.get("meta")
+                    item["season"] = extract_season_from_episode(
+                        item.get("episode"), meta.file_name if meta else None
+                    )
             results.extend(res)
+            try:
+                _close_extra_pages_except(page.context, page)
+            except PlaywrightError:
+                pass
         else:
             logger.warning("Giving up on series target '%s' for %s", label, archive_url)
     return results

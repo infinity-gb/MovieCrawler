@@ -4,8 +4,8 @@ import os
 from urllib.parse import urlparse
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page
 
-from config.settings import settings
 from crawler.browser_manager import BrowserManager
 from crawler.metadata_extractor import (
     extract_season_from_episode,
@@ -37,6 +37,13 @@ from utils.logger import get_logger
 logger = get_logger("crawler.coordinator")
 
 
+def _should_skip_processed(url: str) -> bool:
+    """Return True if SKIP_PROCESSED=1 and the movie already exists in DB."""
+    if os.getenv("SKIP_PROCESSED", "0") != "1":
+        return False
+    return bool(movie_exists(url))
+
+
 def _parse_allowed_seasons() -> set[int]:
     raw = os.getenv("SEASON_FILTER", "").strip()
     if not raw:
@@ -44,8 +51,16 @@ def _parse_allowed_seasons() -> set[int]:
     return {int(x.strip()) for x in raw.split(",") if x.strip().isdigit()}
 
 
+def _ensure_page(page: Page, bm: BrowserManager | None) -> Page:
+    if page is not None and not page.is_closed():
+        return page
+    if bm is not None:
+        logger.warning("Page is closed; recreating via BrowserManager")
+        return bm.new_page(block_ads=True)
+    raise RuntimeError("Page closed and no BrowserManager available")
+
+
 def _discover_and_enqueue(page, category: str) -> int:
-    """Discover movie pages for a category and enqueue them as crawl_tasks."""
     target_sites = discover_target_sites(page, category)
     if not target_sites:
         logger.warning("No target sites found for category %s", category)
@@ -61,25 +76,28 @@ def _discover_and_enqueue(page, category: str) -> int:
 
     added = 0
     for m in movies:
+        if _should_skip_processed(m["url"]):
+            logger.info("Skipping already processed: %s", m["url"])
+            continue
         add_task(m["url"], task_type="movie_page")
         added += 1
     logger.info("Enqueued %d movie page task(s) from %s", added, target_site)
     return added
 
 
-def process_task(page, task: dict) -> bool:
-    """
-    Process one crawl_task.
-    Returns True if task succeeded, False if failed.
-    """
+def process_task(
+    page: Page,
+    task: dict,
+    bm: BrowserManager | None = None,
+) -> tuple[bool, Page]:
     task_id = int(task["id"])
     url = task["url"]
     task_type = (task.get("task_type") or "auto").lower()
 
     logger.info("Processing task id=%s type=%s url=%s", task_id, task_type, url)
 
-    # Discovery task
     if task_type == "discover" or "modlist.in" in url.lower():
+        page = _ensure_page(page, bm)
         parsed = urlparse(url)
         category = "bollywood"
         for part in parsed.query.split("&"):
@@ -88,17 +106,16 @@ def process_task(page, task: dict) -> bool:
                 break
         added = _discover_and_enqueue(page, category)
         if added > 0:
-            return True
+            return True, page
         logger.warning("Discovery task produced 0 movie tasks: %s", url)
-        return False
+        return False, page
 
-    # Direct archive task (optional manual add-task --type archive)
     if task_type == "archive":
+        page = _ensure_page(page, bm)
         results = resolve_archive_url(page, url)
         if not results:
             logger.warning("Archive task failed: %s", url)
-            return False
-        # Store under a synthetic movie key = archive url
+            return False, page
         movie_id = upsert_movie(url, title=f"Archive {url}", is_series=True, total_seasons=None)
         for res in results:
             meta = res["meta"]
@@ -112,13 +129,16 @@ def process_task(page, task: dict) -> bool:
                 episode=res.get("episode"),
                 season=res.get("season"),
             )
-        return True
+        return True, page
 
-    # Standard movie/series page task
+    page = _ensure_page(page, bm)
+    if _should_skip_processed(url):
+        logger.info("Skipping already processed: %s", url)
+        return True, page
     quality_links = extract_quality_links(page, url)
     if not quality_links:
         logger.warning("No quality links found for %s", url)
-        return False
+        return False, page
 
     allowed_seasons = _parse_allowed_seasons()
     season_entries = [q for q in quality_links if q.get("season") is not None]
@@ -134,7 +154,7 @@ def process_task(page, task: dict) -> bool:
                 "SEASON_FILTER=%s matched no Episode Links. Available: %s",
                 sorted(allowed_seasons), page_seasons,
             )
-            return False
+            return False, page
 
     max_links_env = os.getenv("MAX_QUALITY_LINKS", "").strip()
     if max_links_env.isdigit() and int(max_links_env) > 0:
@@ -179,11 +199,9 @@ def process_task(page, task: dict) -> bool:
             q.get("season"), q.get("quality") or "", q["url"],
         )
 
-        results = []
+        results: list[dict] = []
         for attempt in range(1, 4):
-            if page.is_closed():
-                logger.warning("Page closed before attempt %d; recreating...", attempt)
-                page = page.context.browser.new_page()  # fallback; coordinator normally passes healthy page
+            page = _ensure_page(page, bm)
             try:
                 results = resolve_archive_url(
                     page,
@@ -194,13 +212,31 @@ def process_task(page, task: dict) -> bool:
                     },
                 )
             except PlaywrightError as exc:
+                msg = str(exc).lower()
                 logger.warning("Resolve error attempt %d for %s: %s", attempt, q["url"], exc)
                 results = []
+                if (
+                    page.is_closed()
+                    or "closed" in msg
+                    or "err_aborted" in msg
+                    or "detached" in msg
+                ):
+                    if bm is not None:
+                        try:
+                            logger.warning("Browser/page unhealthy (%s); restarting browser", exc)
+                            bm.restart()
+                            page = bm.new_page(block_ads=True)
+                        except PlaywrightError as exc2:
+                            logger.warning("Restart failed: %s", exc2)
+                            break
+                    else:
+                        break
 
             if results:
                 break
             logger.warning("Attempt %d failed for %s; retrying...", attempt, q["url"])
             try:
+                page = _ensure_page(page, bm)
                 if not page.is_closed():
                     page.wait_for_timeout(4000)
             except PlaywrightError:
@@ -250,7 +286,7 @@ def process_task(page, task: dict) -> bool:
             if missing:
                 logger.warning("Missing seasons: %s", missing)
 
-    return resolved > 0
+    return (resolved > 0), page
 
 
 def run_pending_tasks(
@@ -258,11 +294,6 @@ def run_pending_tasks(
     category: str | None = None,
     auto_discover: bool = True,
 ) -> dict:
-    """
-    Main coordinator entry for the `crawl` command.
-    Processes PENDING tasks from SQLite.
-    If no pending tasks exist and auto_discover=True, enqueues discovery for category.
-    """
     init_db()
     reset_count = reset_running_tasks()
     if reset_count:
@@ -275,7 +306,6 @@ def run_pending_tasks(
     with BrowserManager() as bm:
         page = bm.new_page(block_ads=True)
 
-        # If nothing pending, enqueue discovery task
         if auto_discover and get_next_pending_task() is None:
             cat = (category or choose_session_category()).strip().lower()
             logger.info("No pending tasks; enqueueing discovery for category: %s", cat)
@@ -297,10 +327,10 @@ def run_pending_tasks(
 
             try:
                 if page.is_closed():
-                    logger.warning("Page closed; recreating...")
+                    logger.warning("Page closed before task id=%s; recreating...", task_id)
                     page = bm.new_page(block_ads=True)
 
-                ok = process_task(page, task)
+                ok, page = process_task(page, task, bm=bm)
                 if ok:
                     mark_task_completed(task_id)
                     succeeded += 1
@@ -314,12 +344,12 @@ def run_pending_tasks(
                 mark_task_failed(task_id, msg)
                 failed += 1
                 logger.warning("Task id=%s FAILED with Playwright error: %s", task_id, exc)
-                if page.is_closed():
-                    try:
-                        bm.restart()
-                        page = bm.new_page(block_ads=True)
-                    except PlaywrightError as exc2:
-                        logger.warning("Browser restart failed: %s", exc2)
+                try:
+                    logger.warning("Restarting browser after Playwright error")
+                    bm.restart()
+                    page = bm.new_page(block_ads=True)
+                except PlaywrightError as exc2:
+                    logger.warning("Browser restart failed: %s", exc2)
             except Exception as exc:
                 mark_task_failed(task_id, str(exc))
                 failed += 1
