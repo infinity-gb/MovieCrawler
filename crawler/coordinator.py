@@ -75,14 +75,18 @@ def _discover_and_enqueue(page, category: str) -> int:
         return 0
 
     added = 0
+    skipped = 0
     for m in movies:
         if _should_skip_processed(m["url"]):
             logger.info("Skipping already processed: %s", m["url"])
+            skipped += 1
             continue
         add_task(m["url"], task_type="movie_page")
         added += 1
-    logger.info("Enqueued %d movie page task(s) from %s", added, target_site)
-    return added
+    if skipped:
+        logger.info("Skipped %d already-processed movie(s)", skipped)
+    logger.info("Enqueued %d movie page task(s) from %s (skipped %d already-processed)", added, target_site, skipped)
+    return added + skipped
 
 
 def process_task(
